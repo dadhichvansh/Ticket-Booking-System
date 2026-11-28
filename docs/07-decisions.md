@@ -204,3 +204,10 @@
 - Alternatives: create the users in the k6 `setup()` function; insert users by SQL with minted tokens (already rejected in D-25)
 - Why: argon2 makes signup and login slow (D-12), and k6's `setup()` has a time limit and runs once per test, so a failure would force a full rerun. A separate script is resumable: emails are fixed (`stampede-N@example.com`), an existing user (409) is only logged in, and the tokens go to `loadtest/tokens.json` for k6 to read. It uses the real signup and login (D-25).
 - Trade-offs: one more script to run before each benchmark. Tokens expire, so the script is run again before a benchmark if the earlier tokens are older than `JWT_EXPIRES_IN_SECONDS`. The token file is listed in `.gitignore`.
+
+## D-30: The stampede scenario is fixed and deterministic, so every benchmark sees the same demand
+
+- Date: 2026-11-28
+- Alternatives: seat choice with `Math.random` (different demand in every run); a closed model with 5,000 VUs that each sleep a random time; a scenario that only does holds
+- Why: NFR-5 asks for 5,000 users, 200 seats and a 10-second window, with a mix of popular and spread seats. The `constant-arrival-rate` executor starts exactly 5,000 users evenly over the window and does not slow down when the server is slow (open model), so a slow server shows up as bad latency and not as less load. The seat for user number i comes from a fixed formula in `loadtest/seats.js`, so B1 to B4 see the same demand and can be compared (NFR-20). Each user views the seat map, tries to hold, and if the hold works pays, with one retry after a declined payment (FR-15). The thresholds in the script copy NFR-6 to NFR-8 and NFR-10. 409 and 402 are expected answers and are not counted as errors.
+- Trade-offs: the split "about 60% of users want one of 20 popular seats" is my choice, not a number from the requirements. Every user views the seat map once, before holding, so NFR-6 is measured on one read per user. Cancel is not part of the stampede. If k6 runs out of VUs (`maxVUs` 2000), iterations are dropped and the summary shows it. k6 shares CPU and memory with the app (D-25).
