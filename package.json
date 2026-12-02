@@ -12,6 +12,7 @@
     "start": "node --env-file=.env dist/server.js",
     "typecheck": "tsc --noEmit",
     "loadtest:users": "tsx loadtest/create-users.ts",
+    "loadtest:audit": "tsx --env-file=.env loadtest/audit.ts",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "repository": {
