@@ -76,10 +76,10 @@ Do:
 
 Done when:
 
-- [ ] The stampede script runs end to end and the audit script prints results.
-- [ ] Benchmark B1 is recorded in 09-benchmarks.md: what held, what broke, which NFR targets were missed.
+- [✅] The stampede script runs end to end and the audit script prints results.
+- [✅] Benchmark B1 is recorded in 09-benchmarks.md: what held, what broke, which NFR targets were missed.
       Failing targets here is expected and useful. It is the "before" picture.
-- [ ] NFR-1 query returns 0 rows even in the naive version (the index guarantees it).
+- [✅] NFR-1 query returns 0 rows even in the naive version (the index guarantees it).
 
 ## M4: Redis
 
