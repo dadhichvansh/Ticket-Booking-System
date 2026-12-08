@@ -46,6 +46,20 @@ services:
       retries: 10
       start_period: 5s
 
+  redis:
+    image: redis:8-alpine
+    container_name: ticketbooking-redis
+    # No snapshots and no AOF: a restart gives an empty Redis (D-32)
+    command: ['redis-server', '--save', '', '--appendonly', 'no']
+    ports:
+      # Localhost only, like the mock
+      - '127.0.0.1:6379:6379'
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
 volumes:
   pgdata:
   mockdata:
