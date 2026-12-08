@@ -218,3 +218,10 @@
 - Alternatives: a SQL file run through psql with a PowerShell wrapper
 - Why: NFR-2 and NFR-3 are about money moving, and the database cannot see inside the payment service (04, "What the database cannot prove"). One script can run the settle check and the NFR-1 to NFR-4 queries from 04 Step 4, read `GET /admin/ledger` from the mock, match charges and refunds by key, and print PASS, FAIL or SKIPPED for each check with a non-zero exit code on any failure. The same script is reused in M5, M6 and M10.
 - Trade-offs: the script assumes a clean start (mock reset, no leftover payments or bookings from other tests), because it audits the whole database and compares it with the whole ledger. The seat-map check needs the app running. The Redis half of NFR-4 and the notification check are printed as SKIPPED until M4 and M6, with the reason. A FAIL in benchmark B1 is expected on the naive baseline and is the "before" picture, not a script bug.
+
+## D-32: Redis runs without persistence
+
+- Date: 2026-12-08
+- Alternatives: the image's default snapshots (RDB); append-only file (AOF)
+- Why: D-2 accepts that holds are lost on a Redis restart. With snapshots, a restart could bring back old holds and the `redis:boot` marker, so the app would not run the rebuild (03 sections 5.2 and 6.6). An empty Redis after a restart is a clear, known state.
+- Trade-offs: every restart loses all holds, the seat-map cache and the rate-limit counters. PostgreSQL still protects bookings (D-3).
