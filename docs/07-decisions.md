@@ -225,3 +225,10 @@
 - Alternatives: the image's default snapshots (RDB); append-only file (AOF)
 - Why: D-2 accepts that holds are lost on a Redis restart. With snapshots, a restart could bring back old holds and the `redis:boot` marker, so the app would not run the rebuild (03 sections 5.2 and 6.6). An empty Redis after a restart is a clear, known state.
 - Trade-offs: every restart loses all holds, the seat-map cache and the rate-limit counters. PostgreSQL still protects bookings (D-3).
+
+## D-33: node-redis client, commands fail at once when Redis is down, app starts without Redis
+
+- Date: 2026-12-09
+- Alternatives: ioredis; commands wait in a queue until Redis returns; the app refuses to start without Redis
+- Why: the node-redis package (`redis`) ships its own TypeScript types and supports Lua scripts (D-5). With the offline queue disabled, a command sent while Redis is down fails at once, so a hold request can answer `503` fast (D-15, NFR-10) instead of hanging. The app starts without Redis and the client reconnects by itself, so a Redis restart (F4, NFR-12) never crashes an app copy.
+- Trade-offs: a request during a Redis outage fails instead of waiting, which is intended. The reconnect wait grows from 200 ms to 2 s and stays there.
