@@ -13,6 +13,11 @@ const envSchema = z.object({
   POSTGRES_DB: z.string().min(1, 'POSTGRES_DB is required'),
   POSTGRES_PORT: z.coerce.number().int().positive().default(5432),
 
+  REDIS_URL: z
+    .string()
+    .regex(/^rediss?:\/\//, 'REDIS_URL must start with redis:// or rediss://')
+    .default('redis://127.0.0.1:6379'),
+
   JWT_SECRET: z
     .string()
     .min(32, 'JWT_SECRET must be at least 32 characters long'),

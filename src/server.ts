@@ -2,10 +2,13 @@ import { app } from './app.js';
 import { config } from './config.js';
 import { logger } from './logger.js';
 import { closePool } from './db.js';
+import { closeRedis, connectRedis } from './redis.js';
 
 const server = app.listen(config.PORT, () => {
   logger.info({ port: config.PORT }, 'server listening');
 });
+
+connectRedis();
 
 function shutdown(signal: string): void {
   logger.info({ signal }, 'shutting down');
@@ -17,6 +20,7 @@ function shutdown(signal: string): void {
 
   server.close(async () => {
     try {
+      await closeRedis();
       await closePool();
       logger.info('server closed');
       process.exit(0);
