@@ -232,3 +232,10 @@
 - Alternatives: ioredis; commands wait in a queue until Redis returns; the app refuses to start without Redis
 - Why: the node-redis package (`redis`) ships its own TypeScript types and supports Lua scripts (D-5). With the offline queue disabled, a command sent while Redis is down fails at once, so a hold request can answer `503` fast (D-15, NFR-10) instead of hanging. The app starts without Redis and the client reconnects by itself, so a Redis restart (F4, NFR-12) never crashes an app copy.
 - Trade-offs: a request during a Redis outage fails instead of waiting, which is intended. The reconnect wait grows from 200 ms to 2 s and stays there.
+
+## D-34: Redis scripts are sent with EVAL, not EVALSHA
+
+- Date: 2026-12-10
+- Alternatives: SCRIPT LOAD once and call EVALSHA (smaller messages); node-redis `defineScript`
+- Why: Redis runs without persistence (D-32), so a restart also forgets loaded scripts. EVALSHA would then fail with NOSCRIPT until the script is loaded again, which would hurt failure test F4 (NFR-12). EVAL sends the script text on every call, so a restart changes nothing. The scripts are about 20 lines.
+- Trade-offs: every hold request sends the script text to Redis. The cost is not measured. If B2 shows it matters, switch to EVALSHA with a reload on NOSCRIPT and log a new decision.
