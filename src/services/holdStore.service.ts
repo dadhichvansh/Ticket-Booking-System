@@ -55,11 +55,35 @@ end
 return 1
 `;
 
+// Read the caller's current hold (05 section 7.3). One script, so the pointer,
+// the owner check and the remaining life are read in one step.
+//   KEYS[1] = userhold:{userId}   ARGV[1] = userId
+// Reply: {1, "eventId:seatId", secondsLeft}, or {0, "", 0} when there is no
+// live hold (no pointer, or the pointer is stale).
+// The 'hold:' prefix below must match holdKey() above.
+const GET_HOLD_SCRIPT = `
+local ref = redis.call('GET', KEYS[1])
+if not ref then
+  return {0, '', 0}
+end
+local seatKey = 'hold:' .. ref
+if redis.call('GET', seatKey) ~= ARGV[1] then
+  return {0, '', 0}
+end
+return {1, ref, redis.call('TTL', seatKey)}
+`;
+
 export type TakeHoldResult =
   | { result: 'created'; expiresInSeconds: number }
   | { result: 'existing'; expiresInSeconds: number }
   | { result: 'taken' }
   | { result: 'already_has_hold' };
+
+export type CurrentHold = {
+  eventId: string;
+  seatId: string;
+  expiresInSeconds: number;
+};
 
 export async function takeHold(
   userId: string,
@@ -107,4 +131,28 @@ export async function releaseHold(
     arguments: [userId, `${eventId}:${seatId}`],
   });
   return reply === 1;
+}
+
+// Returns the user's live hold, or null if there is none.
+export async function getHold(userId: string): Promise<CurrentHold | null> {
+  const reply: unknown = await redis.eval(GET_HOLD_SCRIPT, {
+    keys: [userHoldKey(userId)],
+    arguments: [userId],
+  });
+
+  if (!Array.isArray(reply) || typeof reply[0] !== 'number') {
+    throw new Error('unexpected reply from the get-hold script');
+  }
+  if (reply[0] === 0) return null;
+
+  const ref: unknown = reply[1];
+  const seconds: unknown = reply[2];
+  if (typeof ref !== 'string' || typeof seconds !== 'number') {
+    throw new Error('unexpected reply from the get-hold script');
+  }
+  const [eventId, seatId] = ref.split(':');
+  if (!eventId || !seatId) {
+    throw new Error(`bad hold reference from the get-hold script: ${ref}`);
+  }
+  return { eventId, seatId, expiresInSeconds: seconds };
 }

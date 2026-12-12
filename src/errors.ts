@@ -12,6 +12,7 @@ const ERROR_STATUS = {
   seat_taken: 409,
   already_has_hold: 409,
   hold_not_active: 409,
+  payment_in_progress: 409,
   seat_lost: 409,
   booking_not_cancellable: 409,
   rate_limited: 429,

@@ -2,9 +2,9 @@ import { query } from '../db.js';
 import { AppError } from '../errors.js';
 import { logger } from '../logger.js';
 import {
+  getHold,
   releaseHold,
   takeHold,
-  type TakeHoldResult,
 } from './holdStore.service.js';
 import { seatBelongsToEvent } from './seatCatalog.service.js';
 
@@ -21,15 +21,11 @@ function reasonOf(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-// Any failure of the Redis call becomes 503 (05 section 9). The reason is
+// Any failure of a Redis call becomes 503 (05 section 9). The reason is
 // logged. Failing closed is safe: no hold is granted without Redis.
-async function takeHoldOr503(
-  userId: string,
-  eventId: string,
-  seatId: string,
-): Promise<TakeHoldResult> {
+async function orUnavailable<T>(work: Promise<T>): Promise<T> {
   try {
-    return await takeHold(userId, eventId, seatId);
+    return await work;
   } catch (err) {
     logger.warn({ reason: reasonOf(err) }, 'hold: redis call failed');
     throw new AppError(
@@ -38,6 +34,19 @@ async function takeHoldOr503(
       2,
     );
   }
+}
+
+function toView(
+  eventId: string,
+  seatId: string,
+  expiresInSeconds: number,
+): HoldView {
+  return {
+    eventId,
+    seatId,
+    expiresAt: new Date(Date.now() + expiresInSeconds * 1000).toISOString(),
+    expiresInSeconds,
+  };
 }
 
 // If Redis is down here, the hold expires by itself and the D-13 check
@@ -93,7 +102,7 @@ export async function createHold(
   }
 
   // 2. Redis decides (D-5). Losers end here.
-  const taken = await takeHoldOr503(userId, eventId, seatId);
+  const taken = await orUnavailable(takeHold(userId, eventId, seatId));
   if (taken.result === 'taken') {
     throw new AppError('seat_taken', 'Seat is already held or booked');
   }
@@ -109,13 +118,38 @@ export async function createHold(
 
   return {
     created: taken.result === 'created',
-    hold: {
-      eventId,
-      seatId,
-      expiresAt: new Date(
-        Date.now() + taken.expiresInSeconds * 1000,
-      ).toISOString(),
-      expiresInSeconds: taken.expiresInSeconds,
-    },
+    hold: toView(eventId, seatId, taken.expiresInSeconds),
   };
+}
+
+// GET /api/holds/me (05 section 7.3)
+export async function getMyHold(userId: string): Promise<HoldView | null> {
+  const current = await orUnavailable(getHold(userId));
+  if (!current) return null;
+  return toView(current.eventId, current.seatId, current.expiresInSeconds);
+}
+
+// DELETE /api/holds/me (05 section 7.3). Returns true if a hold was released.
+export async function releaseMyHold(userId: string): Promise<boolean> {
+  const current = await orUnavailable(getHold(userId));
+  if (!current) return false;
+
+  // Releasing while a payment is started would only cause a pointless refund
+  // later (05 section 7.3).
+  const inFlight = await query<{ id: string }>(
+    `SELECT id FROM payments
+     WHERE user_id = $1 AND seat_id = $2 AND status = 'started'
+     LIMIT 1`,
+    [userId, current.seatId],
+  );
+  if (inFlight.length > 0) {
+    throw new AppError(
+      'payment_in_progress',
+      'A payment for this hold is in progress',
+    );
+  }
+
+  return await orUnavailable(
+    releaseHold(userId, current.eventId, current.seatId),
+  );
 }
