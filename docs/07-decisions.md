@@ -239,3 +239,17 @@
 - Alternatives: SCRIPT LOAD once and call EVALSHA (smaller messages); node-redis `defineScript`
 - Why: Redis runs without persistence (D-32), so a restart also forgets loaded scripts. EVALSHA would then fail with NOSCRIPT until the script is loaded again, which would hurt failure test F4 (NFR-12). EVAL sends the script text on every call, so a restart changes nothing. The scripts are about 20 lines.
 - Trade-offs: every hold request sends the script text to Redis. The cost is not measured. If B2 shows it matters, switch to EVALSHA with a reload on NOSCRIPT and log a new decision.
+
+## D-35: In M4 the hold route has no Idempotency-Key header yet
+
+- Date: 2026-12-10
+- Alternatives: build the idempotency table now (D-14); require the header in M4 and ignore it
+- Why: the idempotency table and its rules are built in M5 (05 section 7.1). Adding D-14's extra PostgreSQL writes now would add load before benchmark B2 and would be half-built. A repeat by the same user for the same seat already returns the existing hold with 200, and PostgreSQL still decides bookings (NFR-1).
+- Trade-offs: until M5, `POST /api/holds` does not follow FR-23 fully. M5 closes this, and D-14 stays valid for the final system.
+
+## D-36: Seat membership is checked against an in-memory list of seat ids, loaded once per event
+
+- Date: 2026-12-12
+- Alternatives: one indexed PostgreSQL lookup on `seats` for every hold request (05 section 7.2 step 1); skip the check and let the winner's PostgreSQL query catch a wrong seat
+- Why: the lookup would send every hold request, including losers, to PostgreSQL. That breaks "losers are answered by Redis alone" (NFR-8) and competes for the 10 pool connections during the stampede. Seats are seeded and never change (A-4), and 05 section 7.2 allows an in-memory list if the lookup is slow. The list holds seat ids as PostgreSQL prints them, so `"0160"` is rejected. Otherwise Redis would get two different keys (`hold:1:0160` and `hold:1:160`) for one seat. Concurrent first requests share one load, and an empty result is never stored, so random event ids cannot grow memory.
+- Trade-offs: each app copy keeps its own identical list. This does not break the stateless rule (03 section 4), because the list decides nothing about who owns a seat. If seats are ever edited at runtime, the list needs a refresh rule.
