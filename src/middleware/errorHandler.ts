@@ -25,10 +25,16 @@ export const errorHandler: ErrorRequestHandler = (err, req, res, next) => {
 
   const appErr = toAppError(err);
 
-  if (appErr.status >= 500) {
+  // service_unavailable is an expected answer during a Redis outage. The real
+  // reason is already logged where it happened, so no stack trace here.
+  if (appErr.status >= 500 && appErr.code !== 'service_unavailable') {
     logger.error({ err }, 'request failed'); // full detail, log only
   } else {
     logger.warn({ code: appErr.code }, 'request rejected');
+  }
+
+  if (appErr.retryAfterSeconds !== undefined) {
+    res.set('Retry-After', String(appErr.retryAfterSeconds));
   }
 
   res.status(appErr.status).json({
