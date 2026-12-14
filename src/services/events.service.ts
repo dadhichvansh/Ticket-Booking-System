@@ -1,5 +1,7 @@
 import { query } from '../db.js';
 import { AppError } from '../errors.js';
+import { logger } from '../logger.js';
+import { getHeldSeatIds } from './holdStore.service.js';
 
 type EventRow = {
   id: string; // BIGINT comes back from pg as a string
@@ -55,7 +57,9 @@ export async function getEvent(eventId: string) {
   return toEvent(row);
 }
 
-// Seat map from PostgreSQL only (05 section 3.5). Redis holds come in M4.
+// Seat map (05 section 3.5). Booked seats come from PostgreSQL, held seats
+// from Redis. If Redis cannot be reached, the map is built from PostgreSQL
+// only and says "holdsKnown": false (05 section 9, D-15).
 export async function getSeatMap(eventId: string) {
   const eventRows = await query<{ id: string }>(
     'SELECT id FROM events WHERE id = $1',
@@ -85,14 +89,35 @@ export async function getSeatMap(eventId: string) {
   const [seats, booked] = await Promise.all([seatsQuery, bookedQuery]);
   const bookedIds = new Set(booked.map((b) => b.seat_id));
 
+  let heldIds = new Set<string>();
+  let holdsKnown = true;
+  try {
+    heldIds = await getHeldSeatIds(
+      eventId,
+      seats.map((s) => s.id),
+    );
+  } catch (err) {
+    holdsKnown = false;
+    logger.warn(
+      { reason: err instanceof Error ? err.message : String(err) },
+      'seat map: redis unavailable, holds not shown',
+    );
+  }
+
   return {
     eventId,
     generatedAt: new Date().toISOString(),
+    holdsKnown,
     seats: seats.map((s) => ({
       id: s.id,
       row: s.row_label,
       number: s.seat_number,
-      status: bookedIds.has(s.id) ? ('booked' as const) : ('available' as const),
+      // booked wins over held: a confirmed booking may still have a hold key
+      status: bookedIds.has(s.id)
+        ? ('booked' as const)
+        : heldIds.has(s.id)
+          ? ('held' as const)
+          : ('available' as const),
     })),
   };
 }

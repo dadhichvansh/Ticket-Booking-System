@@ -156,3 +156,22 @@ export async function getHold(userId: string): Promise<CurrentHold | null> {
   }
   return { eventId, seatId, expiresInSeconds: seconds };
 }
+
+// Which of these seats have a live hold key? (seat map, 05 section 3.5)
+// One MGET for all seats of the event. Only seat ids come back, never the
+// user id stored in the key. Throws when Redis is not reachable, and the
+// caller decides what to do (the seat map answers "holdsKnown": false).
+export async function getHeldSeatIds(
+  eventId: string,
+  seatIds: string[],
+): Promise<Set<string>> {
+  const held = new Set<string>();
+  if (seatIds.length === 0) return held;
+
+  const values = await redis.mGet(seatIds.map((id) => holdKey(eventId, id)));
+  values.forEach((value, i) => {
+    const seatId = seatIds[i];
+    if (value !== null && seatId !== undefined) held.add(seatId);
+  });
+  return held;
+}
