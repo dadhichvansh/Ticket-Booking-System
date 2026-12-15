@@ -1,7 +1,15 @@
+import { setTimeout as sleep } from 'node:timers/promises';
 import { query } from '../db.js';
 import { AppError } from '../errors.js';
 import { logger } from '../logger.js';
 import { getHeldSeatIds } from './holdStore.service.js';
+import {
+  readFresh,
+  readStale,
+  storeMap,
+  tryLock,
+  unlock,
+} from './seatMapCache.service.js';
 
 type EventRow = {
   id: string; // BIGINT comes back from pg as a string
@@ -19,6 +27,18 @@ type SeatRow = {
 
 type BookedSeatRow = {
   seat_id: string;
+};
+
+export type SeatMap = {
+  eventId: string;
+  generatedAt: string;
+  holdsKnown: boolean;
+  seats: {
+    id: string;
+    row: string;
+    number: number;
+    status: 'available' | 'held' | 'booked';
+  }[];
 };
 
 // totalSeats is counted from the seats table (05 section 3.3).
@@ -57,10 +77,10 @@ export async function getEvent(eventId: string) {
   return toEvent(row);
 }
 
-// Seat map (05 section 3.5). Booked seats come from PostgreSQL, held seats
-// from Redis. If Redis cannot be reached, the map is built from PostgreSQL
-// only and says "holdsKnown": false (05 section 9, D-15).
-export async function getSeatMap(eventId: string) {
+// Builds the map from PostgreSQL (booked seats) and Redis (held seats).
+// If Redis cannot be reached, the map is built from PostgreSQL only and says
+// "holdsKnown": false (05 section 9, D-15). eventId must be canonical.
+async function buildSeatMap(eventId: string): Promise<SeatMap> {
   const eventRows = await query<{ id: string }>(
     'SELECT id FROM events WHERE id = $1',
     [eventId],
@@ -120,4 +140,66 @@ export async function getSeatMap(eventId: string) {
           : ('available' as const),
     })),
   };
+}
+
+// A cache problem must never break the seat map. undefined = Redis failed.
+async function safely<T>(work: () => Promise<T>): Promise<T | undefined> {
+  try {
+    return await work();
+  } catch (err) {
+    logger.debug(
+      { reason: err instanceof Error ? err.message : String(err) },
+      'seat map cache: redis call failed',
+    );
+    return undefined;
+  }
+}
+
+function parseMap(json: string): SeatMap {
+  // We wrote this JSON ourselves in storeMap
+  return JSON.parse(json) as SeatMap;
+}
+
+// How long a request that lost the lock waits when there is no stale copy
+const WAIT_TRIES = 5;
+const WAIT_STEP_MS = 40;
+
+// Seat map with the cache (D-4, D-37). The caller's eventId is validated as
+// digits only (up to 18), but "01" and "1" are the same event in PostgreSQL
+// and different keys in Redis, so the plain form is used from here on.
+export async function getSeatMap(eventId: string): Promise<SeatMap> {
+  const id = String(BigInt(eventId));
+
+  // 1. Fresh copy: no PostgreSQL work
+  const fresh = await safely(() => readFresh(id));
+  if (fresh === undefined) return buildSeatMap(id); // Redis down, no cache
+  if (fresh !== null) return parseMap(fresh);
+
+  // 2. Miss: one request rebuilds, under the lock
+  const token = await safely(() => tryLock(id));
+  if (token === undefined) return buildSeatMap(id);
+  if (token !== null) {
+    try {
+      const map = await buildSeatMap(id);
+      // Never store a map that was built without the holds
+      if (map.holdsKnown) await safely(() => storeMap(id, JSON.stringify(map)));
+      return map;
+    } finally {
+      await safely(() => unlock(id, token));
+    }
+  }
+
+  // 3. Someone else is rebuilding: return the stale copy
+  const stale = await safely(() => readStale(id));
+  if (stale) return parseMap(stale);
+
+  // 4. No stale copy yet (first request): wait a little for the rebuild
+  for (let i = 0; i < WAIT_TRIES; i++) {
+    await sleep(WAIT_STEP_MS);
+    const again = await safely(() => readFresh(id));
+    if (again) return parseMap(again);
+  }
+
+  // 5. Still nothing: build it without storing it
+  return buildSeatMap(id);
 }
