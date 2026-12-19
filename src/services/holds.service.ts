@@ -1,6 +1,7 @@
 import { query } from '../db.js';
 import { AppError } from '../errors.js';
 import { logger } from '../logger.js';
+import { ensureBooted } from './bootMarker.service.js';
 import {
   getHold,
   releaseHold,
@@ -103,6 +104,17 @@ export async function createHold(
 
   // 2. Redis decides (D-5). Losers end here.
   const taken = await orUnavailable(takeHold(userId, eventId, seatId));
+
+  // Redis lost its data (restart marker missing, D-39). Start the rebuild in
+  // the background (it never rejects) and answer 503 (05 section 9).
+  if (taken.result === 'not_ready') {
+    void ensureBooted();
+    throw new AppError(
+      'service_unavailable',
+      'Seat holds are starting up. Try again shortly.',
+      2,
+    );
+  }
   if (taken.result === 'taken') {
     throw new AppError('seat_taken', 'Seat is already held or booked');
   }

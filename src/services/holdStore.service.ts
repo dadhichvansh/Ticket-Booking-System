@@ -5,20 +5,30 @@ import { redis } from '../redis.js';
 export const holdKey = (eventId: string, seatId: string): string =>
   `hold:${eventId}:${seatId}`;
 export const userHoldKey = (userId: string): string => `userhold:${userId}`;
+// Restart marker (03 section 6.6, D-39). No expiry. A Redis restart removes it.
+export const bootKey = 'redis:boot';
 
 // Take a hold (03 section 6.2, D-5). Redis runs the whole script as one step,
 // so two users can never both win the same seat.
 //   KEYS[1] = userhold:{userId}      ARGV[1] = userId
 //   KEYS[2] = hold:{eventId}:{seatId} ARGV[2] = "eventId:seatId"
-//                                     ARGV[3] = life in seconds
-// Reply: {code, seconds}  code 0 taken, 1 created, 2 existing, 3 already_has_hold
+//   KEYS[3] = redis:boot              ARGV[3] = life in seconds
+//                                     ARGV[4] = "1" check the marker, "0" do not
+// Reply: {code, seconds}
+//   0 taken, 1 created, 2 existing, 3 already_has_hold, 4 not_ready
 // The 'hold:' prefix below must match holdKey() above.
 const TAKE_HOLD_SCRIPT = `
 local userHold = KEYS[1]
 local seatHold = KEYS[2]
+local bootKey = KEYS[3]
 local userId = ARGV[1]
 local seatRef = ARGV[2]
 local ttl = tonumber(ARGV[3])
+local checkBoot = ARGV[4]
+
+if checkBoot == '1' and redis.call('EXISTS', bootKey) == 0 then
+  return {4, 0}
+end
 
 local current = redis.call('GET', userHold)
 if current then
@@ -77,7 +87,8 @@ export type TakeHoldResult =
   | { result: 'created'; expiresInSeconds: number }
   | { result: 'existing'; expiresInSeconds: number }
   | { result: 'taken' }
-  | { result: 'already_has_hold' };
+  | { result: 'already_has_hold' }
+  | { result: 'not_ready' };
 
 export type CurrentHold = {
   eventId: string;
@@ -85,15 +96,23 @@ export type CurrentHold = {
   expiresInSeconds: number;
 };
 
+// checkBoot is true for every normal hold request. Only the rebuild after a
+// Redis restart passes false (D-39).
 export async function takeHold(
   userId: string,
   eventId: string,
   seatId: string,
   ttlSeconds: number = config.HOLD_SECONDS,
+  checkBoot: boolean = true,
 ): Promise<TakeHoldResult> {
   const reply: unknown = await redis.eval(TAKE_HOLD_SCRIPT, {
-    keys: [userHoldKey(userId), holdKey(eventId, seatId)],
-    arguments: [userId, `${eventId}:${seatId}`, String(ttlSeconds)],
+    keys: [userHoldKey(userId), holdKey(eventId, seatId), bootKey],
+    arguments: [
+      userId,
+      `${eventId}:${seatId}`,
+      String(ttlSeconds),
+      checkBoot ? '1' : '0',
+    ],
   });
 
   if (
@@ -114,6 +133,8 @@ export async function takeHold(
       return { result: 'existing', expiresInSeconds: seconds };
     case 3:
       return { result: 'already_has_hold' };
+    case 4:
+      return { result: 'not_ready' };
     default:
       throw new Error(`unknown code from the hold script: ${code}`);
   }

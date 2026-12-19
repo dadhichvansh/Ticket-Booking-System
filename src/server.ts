@@ -2,12 +2,19 @@ import { app } from './app.js';
 import { config } from './config.js';
 import { logger } from './logger.js';
 import { closePool } from './db.js';
-import { closeRedis, connectRedis } from './redis.js';
+import { closeRedis, connectRedis, redis } from './redis.js';
+import { ensureBooted } from './services/bootMarker.service.js';
 
 const server = app.listen(config.PORT, () => {
   logger.info({ port: config.PORT }, 'server listening');
 });
 
+// "ready" fires on the first connect and after every reconnect. If Redis came
+// back empty, the marker is missing and the rebuild runs now, without waiting
+// for a hold request (D-39). ensureBooted never rejects.
+redis.on('ready', () => {
+  void ensureBooted();
+});
 connectRedis();
 
 function shutdown(signal: string): void {
