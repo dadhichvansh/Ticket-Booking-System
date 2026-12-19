@@ -26,6 +26,11 @@ const envSchema = z.object({
   // How long a seat hold lives (FR-9). Default 5 minutes.
   HOLD_SECONDS: z.coerce.number().int().positive().default(300),
 
+  // Requests per second (FR-29, NFR-16). The IP limit is raised for
+  // benchmarks (A-5). The user limit stays on.
+  RATE_LIMIT_USER_PER_SECOND: z.coerce.number().int().positive().default(20),
+  RATE_LIMIT_IP_PER_SECOND: z.coerce.number().int().positive().default(100),
+
   MOCK_PAYMENT_URL: z.url().default('http://127.0.0.1:4000'),
   PAYMENT_TIMEOUT_MS: z.coerce.number().int().positive().default(5000),
 });
