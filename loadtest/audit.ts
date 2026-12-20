@@ -1,16 +1,30 @@
-// Audit after a load test or a failure test (04 Step 4, D-31).
-// Run from the repo root, with the app and the mock running:
+// Audit after a load test or a failure test (04 Step 4, D-31, D-40).
+// Run from the repo root, with the app, the mock and Redis running:
 //   npm run loadtest:audit
-// Optional settings (environment variables): EVENT_ID, BASE_URL, MOCK_PAYMENT_URL
+// Optional settings (environment variables): EVENT_ID, BASE_URL, MOCK_PAYMENT_URL, REDIS_URL
 //
 // Assumes a clean start: the mock was reset and no payments or bookings
 // exist from other tests. Exit code 0 = no FAIL, 1 = at least one FAIL.
+import { setTimeout as sleep } from 'node:timers/promises';
 import pg from 'pg';
 import type { Client as PgClient, QueryResultRow } from 'pg';
+import { createClient } from 'redis';
 
 const EVENT_ID = process.env.EVENT_ID ?? '1';
 const BASE_URL = process.env.BASE_URL ?? 'http://127.0.0.1:3000';
 const MOCK_URL = process.env.MOCK_PAYMENT_URL ?? 'http://127.0.0.1:4000';
+const REDIS_URL = process.env.REDIS_URL ?? 'redis://127.0.0.1:6379';
+
+const BOOT_KEY = 'redis:boot'; // restart marker (03 section 6.6, D-39)
+const MARKER_WAIT_MS = 15_000; // how long to wait for the marker (D-40)
+const SEATMAP_WAIT_MS = 15_000; // how long to wait for a fresh seat map (D-40)
+
+const startedAt = Date.now();
+
+const MARKER_CHECK = 'NFR-4: Redis restart marker is set';
+const CONFLICT_CHECK = 'NFR-4: hold keys on a seat with an active booking';
+const EXPIRY_CHECK = 'NFR-4: hold keys without an expiry';
+const FORM_CHECK = 'NFR-4: hold keys in an unexpected form';
 
 type Result = 'PASS' | 'FAIL' | 'SKIPPED';
 type Check = { name: string; result: Result; detail: string };
@@ -69,7 +83,7 @@ type Ledger = {
   };
 };
 
-type SeatMap = { seats: { id: string; status: string }[] };
+type SeatMap = { generatedAt: string; seats: { id: string; status: string }[] };
 
 type PaymentRow = {
   payment_key: string;
@@ -175,11 +189,29 @@ async function runDatabaseChecks(client: PgClient): Promise<void> {
   expectZero('NFR-3: refund on a booking not cancelled', refundNotCancelled.length, 'refunds');
 }
 
+// The seat map is cached (D-37): 2 s fresh copy, 10 s stale copy. A copy built
+// before the audit started may miss the last writes, so the read is repeated
+// until the map was built after the audit started (D-40).
+async function readFreshSeatMap(): Promise<SeatMap> {
+  const url = `${BASE_URL}/api/events/${EVENT_ID}/seats`;
+  const deadline = Date.now() + SEATMAP_WAIT_MS;
+  for (;;) {
+    const map = (await getJson(url)) as SeatMap;
+    if (!Array.isArray(map.seats)) throw new Error('seat map has no seats array');
+    if (Date.parse(map.generatedAt) >= startedAt) return map;
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `seat map still older than the audit start after ${SEATMAP_WAIT_MS / 1000} s`,
+      );
+    }
+    await sleep(500);
+  }
+}
+
 async function runSeatMapCheck(client: PgClient): Promise<void> {
   // NFR-4, part that needs no Redis: a seat with an active booking must show "booked"
   try {
-    const map = (await getJson(`${BASE_URL}/api/events/${EVENT_ID}/seats`)) as SeatMap;
-    if (!Array.isArray(map.seats)) throw new Error('seat map has no seats array');
+    const map = await readFreshSeatMap();
     const statusById = new Map(map.seats.map((s) => [s.id, s.status]));
     const active = await rows<{ seat_id: string }>(
       client,
@@ -308,6 +340,116 @@ async function runLedgerChecks(client: PgClient): Promise<void> {
   );
 }
 
+// NFR-4, Redis half (04 Step 4, D-40): the hold keys in Redis must agree with
+// the database. Uses its own Redis client, not the app's.
+async function runRedisChecks(pgClient: PgClient): Promise<void> {
+  const redisClient = createClient({
+    url: REDIS_URL,
+    socket: { connectTimeout: 3000, reconnectStrategy: () => false },
+  });
+  // Without a listener, a connection error would crash the audit
+  redisClient.on('error', () => {});
+
+  try {
+    await redisClient.connect();
+  } catch (err) {
+    add(MARKER_CHECK, 'FAIL', `could not reach Redis: ${String(err)}`);
+    return;
+  }
+
+  try {
+    // 1. The restart marker. After a Redis restart the app rebuilds in the
+    // background (D-39), so wait a little for it.
+    const waitStarted = Date.now();
+    let marker = (await redisClient.exists(BOOT_KEY)) === 1;
+    while (!marker && Date.now() - waitStarted < MARKER_WAIT_MS) {
+      await sleep(500);
+      marker = (await redisClient.exists(BOOT_KEY)) === 1;
+    }
+    const waitedMs = Date.now() - waitStarted;
+    add(
+      MARKER_CHECK,
+      marker ? 'PASS' : 'FAIL',
+      marker
+        ? waitedMs >= 500
+          ? `${BOOT_KEY} exists (appeared after ${(waitedMs / 1000).toFixed(1)} s)`
+          : `${BOOT_KEY} exists`
+        : `${BOOT_KEY} still missing after ${MARKER_WAIT_MS / 1000} s: Redis lost its data and the app has not rebuilt`,
+    );
+
+    // 2. All hold keys, with SCAN (never KEYS, it blocks Redis)
+    const found = new Set<string>();
+    let cursor = '0';
+    do {
+      const reply = await redisClient.scan(cursor, { MATCH: 'hold:*', COUNT: 1000 });
+      cursor = String(reply.cursor);
+      for (const key of reply.keys) found.add(key);
+    } while (cursor !== '0');
+    const keys = [...found];
+
+    // 3. Key form: hold:{eventId}:{seatId}, plain numbers (D-36)
+    const seatToKey = new Map<string, string>();
+    const odd: string[] = [];
+    for (const key of keys) {
+      const m = /^hold:([1-9]\d{0,17}):([1-9]\d{0,17})$/.exec(key);
+      const seatId = m?.[2];
+      if (seatId === undefined) odd.push(key);
+      else seatToKey.set(seatId, key);
+    }
+    add(
+      FORM_CHECK,
+      odd.length === 0 ? 'PASS' : 'FAIL',
+      `${odd.length} of ${keys.length} hold keys in an unexpected form` +
+        (odd.length > 0 ? `; e.g. ${odd.slice(0, 3).join(', ')}` : ''),
+    );
+
+    // 4. Every hold key must have an expiry (FR-9). TTL -1 = no expiry.
+    const ttls = await Promise.all(keys.map((k) => redisClient.ttl(k)));
+    const noExpiry = keys.filter((_, i) => ttls[i] === -1);
+    add(
+      EXPIRY_CHECK,
+      noExpiry.length === 0 ? 'PASS' : 'FAIL',
+      `${noExpiry.length} of ${keys.length} hold keys without an expiry` +
+        (noExpiry.length > 0 ? `; e.g. ${noExpiry.slice(0, 3).join(', ')}` : ''),
+    );
+
+    // 5. No seat with an active booking may still have a hold key
+    const seatIds = [...seatToKey.keys()];
+    const active =
+      seatIds.length === 0
+        ? []
+        : await rows<{ seat_id: string }>(
+            pgClient,
+            `SELECT seat_id::text AS seat_id FROM bookings
+             WHERE status IN ('pending','confirmed') AND seat_id = ANY($1::bigint[])`,
+            [seatIds],
+          );
+    let longest = 0;
+    for (const a of active) {
+      const key = seatToKey.get(a.seat_id);
+      if (key === undefined) continue;
+      const ttl = await redisClient.ttl(key);
+      if (ttl > longest) longest = ttl;
+    }
+    add(
+      CONFLICT_CHECK,
+      active.length === 0 ? 'PASS' : 'FAIL',
+      `${active.length} of ${keys.length} hold keys on a seat with an active booking` +
+        (active.length > 0
+          ? `; seats ${active.slice(0, 5).map((a) => a.seat_id).join(', ')}; longest remaining life ${longest} s (a leftover ends by itself, rerun after that)`
+          : ''),
+    );
+  } catch (err) {
+    add('NFR-4: Redis hold checks', 'FAIL', `a Redis or database call failed: ${String(err)}`);
+  } finally {
+    try {
+      await redisClient.quit();
+    } catch {
+      // already closed
+    }
+  }
+}
+
 async function main(): Promise<void> {
   const client = new pg.Client({
     host: process.env.POSTGRES_HOST ?? 'localhost',
@@ -324,15 +466,11 @@ async function main(): Promise<void> {
     await runDatabaseChecks(client);
     await runSeatMapCheck(client);
     await runLedgerChecks(client);
+    await runRedisChecks(client);
   } finally {
     await client.end();
   }
 
-  add(
-    'NFR-4: holds in Redis agree with the database',
-    'SKIPPED',
-    'no Redis until M4',
-  );
   add(
     'Notifications: every notify_ outbox row has a record',
     'SKIPPED',
