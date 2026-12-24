@@ -134,3 +134,119 @@ Broke:
 ### Comparing with B2 to B4
 
 Use the same scenario. For each run record `dropped_iterations`, `holds_ok + holds_conflict + holds_error` (not `iterations`), the p95 and p99 values above, and the audit result. Compare latency only together with `dropped_iterations`, because a run that serves more users is under more load.
+
+## B2: Redis holds and seat-map cache, seat map and hold only
+
+Purpose: compare the Redis hold and the cached seat map with B1. There is no pay phase (D-41).
+
+| Item         | Value                                                                                                                                 |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
+| Date         | 2026-12-24 (India Standard Time, UTC+05:30)                                                                                           |
+| k6 run       | started 16:07:03, scenario ran for 10.0 s                                                                                             |
+| Audit run    | 16:07:16                                                                                                                              |
+| Code version | commit `c8cf256`                                                                                                                      |
+| Machine      | Same as "Test machine (A-6)" above                                                                                                    |
+| Load tool    | k6 v2.4.0 on Windows (D-25)                                                                                                           |
+| App          | 1 copy on the host with `npm run dev`, port 3000, database pool max 10, log level info (one request log line per request)             |
+| Database     | PostgreSQL 16 in Docker. 5,001 users. Event 1: 200 seats                                                                              |
+| Redis        | Redis 8 in Docker, no persistence (D-32), restarted before the run, only `redis:boot` present                                         |
+| Rate limits  | Per IP raised to 100000/s in `.env` (A-5). Per user 20/s (default)                                                                    |
+| Hold life    | 300 s (default)                                                                                                                       |
+| Before k6    | 5,000 tokens created through signup/login (393 s, users already existed), then 250 parallel `GET /api/events/1` to check the IP limit |
+
+### Scenario
+
+5,000 users start evenly over 10 s (500 per second, open model), with 500 to 2,000 VUs allowed. Each user views the seat map and tries to hold one seat on `POST /api/holds`. The seat comes from the same formula as B1 (`loadtest/seats.js`).
+
+### Commands
+
+```powershell
+# Tokens (repo root, app running)
+npm run loadtest:users
+
+# Reset mock and Redis (repo root), then wait until redis:boot exists
+curl.exe -s -X POST http://127.0.0.1:4000/admin/reset
+docker compose restart redis
+docker compose exec -T redis redis-cli EXISTS redis:boot
+
+# Stampede (repo root). bookings, payments, refunds, idempotency_keys and outbox were empty
+Push-Location loadtest
+k6 run stampede.js 2>&1 | Tee-Object ..\benchmarks\b2-k6-output.txt
+Pop-Location
+
+# Hold keys and audit, within 300 s of the start
+docker compose exec -T redis redis-cli --scan --pattern 'hold:*'
+npm run loadtest:audit | Tee-Object benchmarks\b2-audit-output.txt
+```
+
+Raw output: `benchmarks/b2-k6-output.txt` and `benchmarks/b2-audit-output.txt`. Box characters in the k6 file are garbled by the Windows console.
+
+### k6 results
+
+| Metric             | Value                                                             |
+| ------------------ | ----------------------------------------------------------------- |
+| Users that ran     | 5,000 = `holds_ok` 200 + `holds_conflict` 4,800 + `holds_error` 0 |
+| Dropped iterations | 0 (k6 printed no line, and the users add up to 5,000)             |
+| Iterations         | 5,001 (one extra iteration returns at once and is not a user)     |
+| VUs                | 500 allocated, at most 16 active                                  |
+| HTTP requests      | 10,000 (5,000 seat maps, 5,000 holds), 999.1 requests/s           |
+| Failed requests    | 0.00% (0 of 10,000). No 429, no 503                               |
+
+| Latency | Seat map | Hold (all) | Hold conflict (409) | All requests |
+| ------- | -------- | ---------- | ------------------- | ------------ |
+| Average | 6.09 ms  | 10.03 ms   | 9.82 ms             | 8.06 ms      |
+| Median  | 5.1 ms   | 8.58 ms    | 8.49 ms             | 7.42 ms      |
+| p90     | 9.65 ms  | 15.69 ms   | 15.18 ms            | 12.58 ms     |
+| p95     | 12.11 ms | 18.54 ms   | 18.07 ms            | 16.36 ms     |
+| p99     | 17.92 ms | 24.42 ms   | 23.86 ms            | 23.19 ms     |
+| Max     | 55.74 ms | 40.81 ms   | 40.32 ms            | 55.74 ms     |
+
+### Targets
+
+| Target                                     | Measured                        | Result                                                                                                       |
+| ------------------------------------------ | ------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| NFR-5: 5,000 users in 10 s                 | 5,000 ran, 0 dropped            | delivered (seat map and hold only)                                                                           |
+| NFR-6: seat map p95 < 100 ms, p99 < 300 ms | p95 12.11 ms, p99 17.92 ms      | met                                                                                                          |
+| NFR-7: hold p95 < 300 ms                   | p95 18.54 ms                    | met                                                                                                          |
+| NFR-8: lost-seat 409 p95 < 500 ms          | p95 18.07 ms                    | met                                                                                                          |
+| NFR-9: at least 500 requests/s             | 999.1 requests/s over 10 s      | met for this workload. The script sets the rate, so this is not the maximum                                  |
+| NFR-10: unexpected errors < 1%             | 0 of 10,000                     | met                                                                                                          |
+| NFR-14: expired holds released within 10 s | no hold expired during this run | not measured here. A separate single test with a 6 s hold saw the key gone at 6.0 s (resolution about 0.5 s) |
+
+### Audit and cross-checks
+
+Audit: 21 passed, 0 failed, 1 skipped (notification check until M6).
+
+| Cross-check | Values                                                  | Agree |
+| ----------- | ------------------------------------------------------- | ----- |
+| Users       | 200 + 4,800 + 0 = 5,000                                 | yes   |
+| Redis holds | 200 `hold:*` keys, `holds_ok` 200, 200 seats in event 1 | yes   |
+| Hold life   | `hold:1:1` TTL 289 s, read shortly after the run        | yes   |
+| Money       | 0 charges, 0 refunds, 0 bookings (no pay phase)         | yes   |
+
+### Compared with B1
+
+Only these values are compared (D-41).
+
+| Value                       | B1                       | B2                            |
+| --------------------------- | ------------------------ | ----------------------------- |
+| Users that ran              | 2,977                    | 5,000                         |
+| Dropped iterations          | 2,023                    | 0                             |
+| Seat map median / p95 / p99 | 3.72 s / 6.57 s / 6.76 s | 5.1 ms / 12.11 ms / 17.92 ms  |
+| Hold median / p95 / p99     | 3.62 s / 6.76 s / 6.89 s | 8.58 ms / 18.54 ms / 24.42 ms |
+| 409 median / p95 / p99      | 3.65 s / 6.77 s / 6.89 s | 8.49 ms / 18.07 ms / 23.86 ms |
+
+### What held and what broke
+
+Held: every user got an answer, all 200 seats were held, and the hold count in Redis matched k6. No target that this run measured was missed. Nothing was seen to break.
+
+### What B2 did not test
+
+- No payment, booking or cancel. The audit checks on active bookings passed with 0 bookings, so they test little here.
+- No hold expiry, no Redis restart during load, and 1 app copy only.
+
+### Limits of this measurement
+
+- One run, so there is no spread to report.
+- k6, the app and Docker share one 12 GB machine (D-25).
+- B1 and B2 differ in more than one way (Redis holds, seat-map cache, no pay phase), and the cause of the B1 latency was not measured. The improvement cannot be assigned to one change.
