@@ -33,7 +33,7 @@ const idString = z
   .string()
   .regex(/^\d{1,18}$/, 'must be a positive whole number');
 
-// Body of POST /api/holds (05 section 7.2). The baseline uses the same shape.
+// Body of POST /api/holds (05 section 7.2). POST /api/payments uses the same shape (7.4).
 export const holdBodySchema = z.object({
   eventId: idString,
   seatId: idString,

@@ -9,7 +9,6 @@ import { healthRouter } from './routes/health.routes.js';
 import { authRouter } from './routes/auth.routes.js';
 import { eventsRouter } from './routes/events.routes.js';
 import { holdsRouter } from './routes/holds.routes.js';
-import { baselineRouter } from './baseline/baseline.routes.js';
 
 export const app = express();
 
@@ -22,9 +21,6 @@ app.use(express.json({ limit: '10kb' }));
 app.use('/api/auth', rememberBase, authRouter);
 app.use('/api/events', rememberBase, eventsRouter);
 app.use('/api/holds', rememberBase, holdsRouter);
-
-// BASELINE ONLY (D-24). Delete this line and src/baseline/ in M4.
-app.use('/api/baseline', rememberBase, baselineRouter);
 
 app.use(notFound);
 app.use(errorHandler); // always last
