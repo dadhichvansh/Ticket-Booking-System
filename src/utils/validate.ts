@@ -44,4 +44,14 @@ export const bookingIdParamsSchema = z.object({
   bookingId: idString,
 });
 
+// Idempotency-Key header for hold, pay and cancel (05 section 7.1)
+export const idempotencyHeaderSchema = z.object({
+  'Idempotency-Key': z
+    .string()
+    .regex(
+      /^[A-Za-z0-9_-]{8,100}$/,
+      'must be 8 to 100 letters, digits, - or _',
+    ),
+});
+
 export type HoldBody = z.infer<typeof holdBodySchema>;
