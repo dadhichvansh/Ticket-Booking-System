@@ -15,6 +15,8 @@ const ERROR_STATUS = {
   payment_in_progress: 409,
   seat_lost: 409,
   booking_not_cancellable: 409,
+  request_in_progress: 409,
+  idempotency_mismatch: 422,
   rate_limited: 429,
   internal_error: 500,
   service_unavailable: 503,
@@ -35,4 +37,15 @@ export class AppError extends Error {
     this.status = ERROR_STATUS[code];
     this.retryAfterSeconds = retryAfterSeconds;
   }
+}
+
+// The one error format of the API (05 section 1)
+export function errorBody(err: AppError, correlationId: string) {
+  return {
+    error: {
+      code: err.code,
+      message: err.message,
+      correlationId,
+    },
+  };
 }

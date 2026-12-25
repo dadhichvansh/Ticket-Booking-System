@@ -1,5 +1,5 @@
 import type { ErrorRequestHandler } from 'express';
-import { AppError } from '../errors.js';
+import { AppError, errorBody } from '../errors.js';
 import { logger } from '../logger.js';
 
 function toAppError(err: unknown): AppError {
@@ -37,11 +37,5 @@ export const errorHandler: ErrorRequestHandler = (err, req, res, next) => {
     res.set('Retry-After', String(appErr.retryAfterSeconds));
   }
 
-  res.status(appErr.status).json({
-    error: {
-      code: appErr.code,
-      message: appErr.message,
-      correlationId: req.correlationId,
-    },
-  });
+  res.status(appErr.status).json(errorBody(appErr, req.correlationId));
 };
