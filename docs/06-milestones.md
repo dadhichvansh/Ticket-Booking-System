@@ -89,12 +89,12 @@ restart marker and rebuild (03 section 5.2, 05 section 9).
 
 Done when:
 
-- [ ] Two users racing for one seat: exactly one gets `201`, the other gets `409` with no PostgreSQL work.
-- [ ] One hold per user across events (FR-10). A hold expires on its own (FR-9, NFR-14: within 10 seconds of expiry).
-- [ ] A booked seat cannot be held (D-13).
-- [ ] 429 appears when limits are crossed (own rate-limit test, A-5).
-- [ ] With Redis stopped, each endpoint behaves as the table in 05 section 9 says.
-- [ ] Benchmark B2 recorded and compared with B1. Remove the baseline code.
+- [✅] Two users racing for one seat: exactly one gets `201`, the other gets `409` with no PostgreSQL work.
+- [✅] One hold per user across events (FR-10). A hold expires on its own (FR-9, NFR-14: within 10 seconds of expiry).
+- [✅] A booked seat cannot be held (D-13).
+- [✅] 429 appears when limits are crossed (own rate-limit test, A-5).
+- [✅] With Redis stopped, each endpoint behaves as the table in 05 section 9 says.
+- [✅] Benchmark B2 recorded and compared with B1. Remove the baseline code.
 
 ## M5: Full pay flow, idempotency, cancel and refund records
 
