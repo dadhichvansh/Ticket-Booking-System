@@ -4,9 +4,10 @@
 //   k6 run -e USERS=30 -e WINDOW_S=3 stampede.js        (small smoke test)
 // Needs loadtest/tokens.json from:  npm run loadtest:users
 //
-// B2 version (D-41): each user views the seat map and tries to hold a seat on
-// the real POST /api/holds. There is no pay phase until M5 (B3 and B4).
+// Seat map and hold only (D-41): each user views the seat map and tries to hold
+// a seat on POST /api/holds. There is no pay phase until the pay endpoint exists.
 // B1 (database-only baseline with pay) is reproducible from commit ef01e9f.
+// B2 (holds without Idempotency-Key) is reproducible from commit c8cf256.
 import http from 'k6/http';
 import exec from 'k6/execution';
 import { SharedArray } from 'k6/data';
@@ -61,17 +62,25 @@ export const options = {
   },
 };
 
-function params(name, token) {
+// Runs once per k6 run. Every VU gets the same value.
+export function setup() {
+  return {
+    runId: Date.now(),
+  };
+}
+
+function params(name, token, idempotencyKey) {
   return {
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
+      'Idempotency-Key': idempotencyKey,
     },
     tags: { name },
   };
 }
 
-export default function () {
+export default function (data) {
   const i = exec.scenario.iterationInTest; // 0, 1, 2, ... one number per user
   if (i >= USERS) return; // the executor can start one extra iteration: it is not a user
   const token = tokens[i];
@@ -83,8 +92,14 @@ export default function () {
     tags: { name: 'seatmap' },
   });
 
-  // 2. Try to hold the seat on the real endpoint (Redis decides, D-5)
-  const hold = http.post(`${BASE_URL}/api/holds`, body, params('hold', token));
+  // 2. Try to hold the seat on the real endpoint (Redis decides, D-5).
+  // One key per user per run (05 section 7.1).
+  const key = `k6-${data.runId}-${i}`;
+  const hold = http.post(
+    `${BASE_URL}/api/holds`,
+    body,
+    params('hold', token, key),
+  );
   if (hold.status === 201) {
     holdsOk.add(1);
     return;
